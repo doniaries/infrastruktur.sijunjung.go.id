@@ -1,14 +1,17 @@
-name: 🚀 Deploy Website
+name: 🚀 Deploy Infrastruktur (SSH)
+
 on:
   push:
     branches: [main]
     paths:
       - "app/**"
-      - "resources/**"
-      - "routes/**"
-      - "public/**"
+      - "bootstrap/**"
       - "config/**"
       - "database/**"
+      - "lang/**"
+      - "public/**"
+      - "resources/**"
+      - "routes/**"
       - "composer.json"
       - "composer.lock"
       - "package-lock.json"
@@ -16,16 +19,19 @@ on:
       - ".github/workflows/main.yml"
 
   workflow_dispatch:
+    inputs:
+      build_assets:
+        description: "Build ulang asset Vite (CSS/JS)"
+        type: boolean
+        default: false
 
-env:
-  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
-  web-deploy:
-    name: 🎉 Deploy
+  deploy:
+    name: 🚀 Deploy via SSH
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -34,57 +40,104 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: 🟢 Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: "npm"
+      - name: 🔍 Cek kebutuhan build asset Vite
+        id: changes
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.build_assets }}" = "true" ]; then
+            echo "build_assets=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "build_assets=false" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: 🐘 Setup PHP
+        if: steps.changes.outputs.build_assets == 'true'
         uses: shivammathur/setup-php@v2
         with:
           php-version: "8.3"
-          extensions: dom, curl, libxml, mbstring, zip, pcntl, pdo, sqlite, pdo_sqlite, bcmath, soap, intl, readline, gd, exif
+          extensions: mbstring, xml, ctype, iconv, intl, pdo, bcmath, curl
           coverage: none
 
-      - name: 📦 Install Composer dependencies
-        run: composer install --no-dev --prefer-dist --optimize-autoloader --no-scripts
-
-      - name: 📦 Install Node dependencies
-        run: npm ci
-
-      - name: 🏗️ Build assets
-        run: npm run build
-
-      - name: 🚀 Sync via FTP
-        uses: SamKirkland/FTP-Deploy-Action@v4.3.4
+      - name: ⚡ Cache Composer packages
+        if: steps.changes.outputs.build_assets == 'true'
+        id: composer-cache
+        uses: actions/cache@v4
         with:
-          server: ${{ secrets.FTP_SERVER }}
-          username: ${{ secrets.FTP_USERNAME }}
-          password: ${{ secrets.FTP_PASSWORD }}
-          server-dir: ./
-          exclude: |
-            **/.git*
-            **/.git*/**
-            **/tests/**
-            **/.env*
-            **/node_modules/**
-            **/vendor/**
-            **/storage/logs/**
-            **/storage/framework/cache/**
-            **/storage/framework/sessions/**
-            **/storage/framework/views/**
-            **/database/*.sqlite
-            composer.json
-            composer.lock
-            package.json
-            package-lock.json
-            vite.config.js
-            README.md
-            *.md
-            .antigravity/
-            load-test.js
-            phpunit.xml
-            .editorconfig
-            .gitattributes
-            .github/**
+          path: vendor
+          key: ${{ runner.os }}-composer-${{ hashFiles('**/composer.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-composer-
+
+      - name: 📦 Install Composer dependencies
+        if: steps.changes.outputs.build_assets == 'true' && steps.composer-cache.outputs.cache-hit != 'true'
+        run: composer install --no-interaction --prefer-dist --optimize-autoloader --no-dev --no-scripts
+
+      - name: 🟢 Setup Node.js
+        if: steps.changes.outputs.build_assets == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: "npm"
+
+      - name: 📦 Build Vite Assets
+        if: steps.changes.outputs.build_assets == 'true'
+        run: |
+          npm ci
+          npm run build
+
+      - name: 🚀 Sync Git, Assets, Migrate & Clear Cache via SSH
+        env:
+          SSH_HOST: ${{ secrets.SSH_HOST }}
+          SSH_USER: ${{ secrets.SSH_USERNAME }}
+          SSH_PASS: ${{ secrets.SSH_PASSWORD }}
+          SSH_KEY: ${{ secrets.SSH_KEY || secrets.SSH_PRIVATE_KEY }}
+          SSH_PORT: ${{ secrets.SSH_PORT || '45022' }}
+          SSH_DIR: /home/success5/infrastruktur.sijunjung.go.id
+        run: |
+          if [ -z "$SSH_HOST" ] || [ -z "$SSH_USER" ]; then
+            echo "::error::Secret SSH_HOST atau SSH_USERNAME belum diset!"
+            exit 1
+          fi
+
+          REMOTE_CMD="cd ${SSH_DIR} && git fetch origin main && git reset --hard origin/main && php artisan migrate --force && php artisan optimize:clear"
+
+          if [ -n "$SSH_KEY" ]; then
+            if ! printf '%s' "$SSH_KEY" | grep -q "BEGIN .*PRIVATE KEY"; then
+              echo "::error::Secret SSH_KEY bukan Private Key yang valid."
+              exit 1
+            fi
+            mkdir -p ~/.ssh
+            printf '%s\n' "$SSH_KEY" | tr -d '\r' > ~/.ssh/id_deploy
+            chmod 600 ~/.ssh/id_deploy
+
+            if [ "${{ steps.changes.outputs.build_assets }}" = "true" ] && [ -d public/build ]; then
+              scp -i ~/.ssh/id_deploy -P "$SSH_PORT" \
+                -o BatchMode=yes \
+                -o ConnectTimeout=30 \
+                -o IdentitiesOnly=yes \
+                -o PubkeyAcceptedAlgorithms=+ssh-rsa \
+                -o StrictHostKeyChecking=no \
+                -r public/build "${SSH_USER}@${SSH_HOST}:${SSH_DIR}/public/"
+            fi
+
+            ssh -i ~/.ssh/id_deploy -p "$SSH_PORT" \
+              -o BatchMode=yes \
+              -o ConnectTimeout=30 \
+              -o IdentitiesOnly=yes \
+              -o PubkeyAcceptedAlgorithms=+ssh-rsa \
+              -o StrictHostKeyChecking=no \
+              "${SSH_USER}@${SSH_HOST}" \
+              "$REMOTE_CMD"
+          elif [ -n "$SSH_PASS" ]; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq sshpass
+            if [ "${{ steps.changes.outputs.build_assets }}" = "true" ] && [ -d public/build ]; then
+              sshpass -p "$SSH_PASS" scp -P "$SSH_PORT" -o ConnectTimeout=30 -o StrictHostKeyChecking=no \
+                -r public/build "${SSH_USER}@${SSH_HOST}:${SSH_DIR}/public/"
+            fi
+            sshpass -p "$SSH_PASS" ssh -p "$SSH_PORT" -o ConnectTimeout=30 -o StrictHostKeyChecking=no \
+              -o PreferredAuthentications=keyboard-interactive,password \
+              "${SSH_USER}@${SSH_HOST}" \
+              "$REMOTE_CMD"
+          else
+            echo "::error::Set secret SSH_KEY atau SSH_PASSWORD di GitHub Secrets!"
+            exit 1
+          fi
