@@ -122,7 +122,7 @@ class User extends Authenticatable implements FilamentUser
             return false;
         }
 
-        return $this->is_active;
+        return $this->is_active && $this->roles()->exists();
     }
 
     // Method untuk authorization impersonate
